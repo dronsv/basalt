@@ -586,8 +586,8 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     const int B = blk_, D1 = B - 1, RB = B * count;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
-    int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
-    if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
+    int32_t* ht = h_meta_ + (size_t) (4 * B + 1) * out0;
+    if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) (4 * RB + count) * sizeof(int32_t), cudaMemcpyHostToDevice, s), err)) return false;
     native_embed()->gather_dev(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
@@ -640,6 +640,8 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             { std::lock_guard<std::mutex> guard(from_mu_);
               g.min_pos = use_pos_dev ? 0 : std::min(from_[(size_t) sess[i]], pos[i]); }
             g.pos_dev = use_pos_dev ? pos3 + (size_t) (i * B) * 3 : nullptr;
+            // Each graph replay uploads count floors immediately after pos3.
+            g.floor_offset = use_pos_dev ? 3 * (RB - i * B) + i : 0;
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);
@@ -709,16 +711,13 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         return false;
     }
     // the blocks' tokens (the anchor, then the mask token) and positions, one upload
-    int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
+    int32_t* ht = h_meta_ + (size_t) (4 * B + 1) * out0;
     int32_t* hp = ht + RB;
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
         if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
-        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
-        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
         { std::lock_guard<std::mutex> guard(from_mu_);
-          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
+          ht[4 * RB + i] = (int32_t) std::min(from_[(size_t) sess[i]], pos[i]); }
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;

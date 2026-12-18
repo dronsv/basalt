@@ -99,7 +99,7 @@ public:
     /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
     /// draft_batch refuse a session without one.
     bool rings_for(int sess, std::string& err);
-    /// A slot copy leaves its drafter's rings behind. Start attention at the copied position; 0 clears the floor.
+    /// Slot copies and KV restores omit draft rings. Start at the restored position. Zero clears the floor.
     void forget_before(int sess, int64_t pos);
     /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
     void skip_prompt_gap(int sess, int64_t tail);
