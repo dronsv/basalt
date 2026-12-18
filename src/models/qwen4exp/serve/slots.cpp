@@ -476,7 +476,8 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
-    if (df_on) dflash2.forget_before(b, 0);
+    // Restoring target KV leaves the DFlash-2 ring untouched. Ignore stale rows.
+    if (df_on) dflash2.forget_before(b, positions);
     return true;
 }
 
@@ -574,7 +575,8 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (df_on) dflash2.forget_before(b, 0);
+    // Restoring target KV leaves the DFlash-2 ring untouched. Ignore stale rows.
+    if (df_on) dflash2.forget_before(b, positions);
     return true;
 }
 
