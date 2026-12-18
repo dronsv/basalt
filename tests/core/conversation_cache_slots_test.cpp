@@ -43,7 +43,11 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(off.take_freed() == 0, "a take hands the bytes to the session and frees nothing");
         ConversationCache with(1 << 20, 4);   // retaining is a budgeted-cache thing
         const int marker = 0, other = 0;
-        with.retain(kv(152), 16, {}, &marker);
+        auto restored = kv(152);
+        restored.front().draft_ticket = std::make_shared<int>(0);
+        std::weak_ptr<const void> ticket = restored.front().draft_ticket;
+        with.retain(std::move(restored), 16, {}, &marker);
+        check(ticket.expired(), "retaining the allocation releases the parked image ticket");
         const size_t retained = with.retained_bytes();
         check(retained > 0 && with.take_freed() == 0, "retaining counts no free");
         with.drop_reuse_unless(&other);   // another owner arrives: the retained buffers die

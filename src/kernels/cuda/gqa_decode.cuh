@@ -25,7 +25,7 @@ namespace {
 // sums depend on its own range only, never on the window's rows or where the first cell is read from.
 struct Range {
     int64_t pos0 = 0, hi = 0, window = 0, cap = 0, min_pos = 0;
-    int causal = 1, base = 0, block = 0;
+    int causal = 1, base = 0, block = 0, floor_offset = 0;
     const int32_t* pos_dev = nullptr;       // pos0 read from the device (a captured window)
     const uint32_t* tree_mask = nullptr;    // optional [T] ancestor bitmask for tree verify (bit j = node j visible)
 };
@@ -75,7 +75,12 @@ __device__ __forceinline__ const int* seg_row0(const DecSegs& s) { return s.row0
 __device__ __forceinline__ const int* seg_row0(const DevDecSegs& s) { return s.meta->row0; }
 __device__ __forceinline__ const int* seg_tile0(const DecSegs& s) { return s.tile0; }
 __device__ __forceinline__ const int* seg_tile0(const DevDecSegs& s) { return s.meta->tile0; }
-__device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r[k]; }
+__device__ __forceinline__ Range seg_range(const DecSegs& s, int k) {
+    Range r = s.r[k];
+    // Both row_lo and the split chunk base must use the same replay-time bound.
+    if (r.floor_offset > 0) r.min_pos = r.pos_dev[r.floor_offset];
+    return r;
+}
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;

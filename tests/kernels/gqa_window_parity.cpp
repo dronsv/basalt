@@ -576,7 +576,7 @@ int main(int argc, char** argv) {
         float* do_dev = dev<float>(hq_df.size());
         uint16_t* do16_ref = dev<uint16_t>(hq_df.size());
         uint16_t* do16_dev = dev<uint16_t>(hq_df.size());
-        int32_t* dpos_df = dev<int32_t>(1);
+        int32_t* dpos_df = dev<int32_t>(2);
         ck(cudaMemcpy(dq_df, hq_df.data(), hq_df.size() * 4, cudaMemcpyHostToDevice), "df cp q");
         ck(cudaMemcpy(dk_df, hk_df.data(), hk_df.size() * 2, cudaMemcpyHostToDevice), "df cp k");
         ck(cudaMemcpy(dv_df, hv_df.data(), hv_df.size() * 2, cudaMemcpyHostToDevice), "df cp v");
@@ -586,7 +586,7 @@ int main(int argc, char** argv) {
         int pd_ok = 0, pd_tot = 0;
         double pd_ref_abs = 0, pd_ref_rel = 0;
         const auto run_suite = [&](const char* tag, int64_t min_pos, bool causal, bool block, bool wide_mode, bool use_i8,
-                                   const std::vector<int64_t>& positions, bool check_double_last) {
+                                   const std::vector<int64_t>& positions, bool check_double_last, bool dynamic = false) {
             basalt::kernels::GqaWindowSeg cap_seg{};
             cap_seg.k_cache = use_i8 ? nullptr : dk_df;
             cap_seg.v_cache = use_i8 ? nullptr : dv_df;
@@ -600,8 +600,9 @@ int main(int argc, char** argv) {
             cap_seg.min_pos = min_pos;
             cap_seg.causal = causal;
             cap_seg.pos_dev = dpos_df;
-            const int32_t init_p = (int32_t) min_pos;
-            ck(cudaMemcpy(dpos_df, &init_p, 4, cudaMemcpyHostToDevice), "df cp init pos");
+            cap_seg.floor_offset = dynamic ? 1 : 0;
+            const int32_t init_p[2] = {(int32_t) min_pos, 0};
+            ck(cudaMemcpy(dpos_df, init_p, sizeof(init_p), cudaMemcpyHostToDevice), "df cp init pos");
             basalt::kernels::gqa_window_attn_segs(dq_df, NH_DF, NKV_DF, HD, &cap_seg, 1, dscr_df, scr_cells, do_dev, S,
                                                   wide_mode, do16_dev);
             ck(cudaStreamSynchronize(S), "df warm");
@@ -618,11 +619,16 @@ int main(int argc, char** argv) {
                 const int64_t p0 = positions[pi];
                 ++pd_tot;
                 const int32_t p32 = (int32_t) p0;
-                ck(cudaMemcpy(dpos_df, &p32, 4, cudaMemcpyHostToDevice), "df cp pos");
+                const int32_t floor = !dynamic || pi % 4 == 0 ? 0 :
+                                      pi % 4 == 1 ? p32 : pi % 4 == 2 ? p32 / 2 : p32 - 37;
+                const int32_t meta[2] = {p32, floor};
+                ck(cudaMemcpy(dpos_df, meta, sizeof(meta), cudaMemcpyHostToDevice), "df cp pos");
                 basalt::kernels::GqaWindowSeg ref_seg = cap_seg;
                 ref_seg.pos0 = p0;
                 ref_seg.hi = p0 + B_DF;
                 ref_seg.pos_dev = nullptr;
+                ref_seg.floor_offset = 0;
+                if (dynamic) ref_seg.min_pos = floor;
                 ck(cudaMemsetAsync(do_ref, 0, hq_df.size() * 4, S), "z ref");
                 ck(cudaMemsetAsync(do_dev, 0, hq_df.size() * 4, S), "z dev");
                 ck(cudaMemsetAsync(do16_ref, 0, hq_df.size() * 2, S), "z ref16");
@@ -692,6 +698,9 @@ int main(int argc, char** argv) {
             run_suite("plain", 0, causal != 0, false, false, false, wrap_pos, causal == 0);
             run_suite("floor", 130000, causal != 0, false, false, false, floor_pos, false);
         }
+        const std::vector<int64_t> replay = {4096, 4096, 4096, 4096, 2079, 2080, 256000, 256000};
+        run_suite("live_floor", 0, false, true, true, false, replay, false, true);
+        run_suite("live_floor_i8", 0, false, true, true, true, replay, false, true);
         run_suite("wide_fp16", 0, false, true, true, false, wide_pos, false);
         run_suite("wide_int8", 0, false, true, true, true, wide_pos, false);
         const bool ref_bad = !(pd_ref_abs <= 2e-3);

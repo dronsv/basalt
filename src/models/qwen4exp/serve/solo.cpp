@@ -225,6 +225,8 @@ Result Engine::solo_kept(int keep) {
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
+    // Early projection included rejected rows. Only the verified prefix belongs to the image.
+    if (df_on) dflash2.snapshot_keep(solo_b_ >= 0 ? solo_b_ : 0, solo_pos_, keep);
     return {};
 }
 

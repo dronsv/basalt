@@ -185,9 +185,116 @@ uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
     return (uint64_t) c.layers * 2 * (uint64_t) ring_cells(c) * (uint64_t) c.n_kv * (uint64_t) c.head_dim * 2;
 }
 
+// Called after the engine has drained writes for this slot. Ring planes are
+// contiguous in rings_for(). Two rectangles suffice even across ring wrap.
+bool Dflash2Drafter::snapshot_io(int b, DraftSpan span, uint8_t* host, size_t bytes, bool saving, std::string& err) {
+    const size_t row = size_t(c_.n_kv) * c_.head_dim * sizeof(uint16_t);
+    if (span.lo < 0 || span.hi <= span.lo || span.hi - span.lo > c_.window ||
+        bytes != size_t(span.hi - span.lo) * row * 2 * c_.layers) {
+        basalt::log::warn("basalt dflash2", "skipping incompatible snapshot");
+        return false;
+    }
+    const OnDevice on_df(0);
+    const size_t pitch = size_t(cap_) * row, packed = size_t(span.hi - span.lo) * row;
+    auto* dev = reinterpret_cast<uint8_t*>(rings_[size_t(b)][0].k);
+    cudaError_t rc = cudaSuccess;
+    const bool ok = draft_stripes(span, cap_, row, [&](size_t d, size_t h, size_t width) {
+        rc = saving
+            ? cudaMemcpy2D(host + h, packed, dev + d, pitch, width, 2 * c_.layers, cudaMemcpyDeviceToHost)
+            : cudaMemcpy2D(dev + d, pitch, host + h, packed, width, 2 * c_.layers, cudaMemcpyHostToDevice);
+        return rc == cudaSuccess;
+    });
+    // Drain even a partial upload before the slot can be reused. A sync failure
+    // or an unexpected CUDA error may concern the target as well.
+    if (!saving && !draft_ok(cudaStreamSynchronize(nullptr), err)) return false;
+    if (ok) return true;
+    if (rc != cudaErrorInvalidValue && rc != cudaErrorInvalidPitchValue && rc != cudaErrorMemoryAllocation)
+        return draft_ok(rc, err);
+    const auto pending = cudaGetLastError();
+    if (pending != cudaSuccess && pending != rc) return draft_ok(pending, err);
+    basalt::log::warn("basalt dflash2", "skipping snapshot copy (%s)", cudaGetErrorString(rc));
+    return false;
+}
+
+void Dflash2Drafter::snapshot_log(const char* op, DraftSnapshots::Clock::time_point start) {
+    const auto& st = snapshots_.stats;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(DraftSnapshots::Clock::now() - start).count();
+    basalt::log::info("basalt dflash2", "snapshot %s us=%lld bytes=%llu saves=%llu hits=%llu misses=%llu expired=%llu retired=%llu evicted=%llu skipped=%llu",
+        op, (long long) us, (unsigned long long) snapshots_.bytes(), (unsigned long long) st.saves,
+        (unsigned long long) st.hits, (unsigned long long) st.misses, (unsigned long long) st.expired,
+        (unsigned long long) st.retired, (unsigned long long) st.evicted, (unsigned long long) st.skipped);
+}
+
+bool Dflash2Drafter::save_snapshot(int b, int64_t pos, DraftSnapshots::Ticket& owner, std::string& err) {
+    owner.reset();
+    if (!snapshots_.enabled() || !has_rings(b)) return true;
+    const auto start = DraftSnapshots::Clock::now();
+    DraftSpan span;
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        span = committed_[size_t(b)];
+        span.lo = std::max(span.lo, from_[size_t(b)]);
+    }
+    std::lock_guard<std::mutex> cache(snapshot_mu_);
+    // No inference from a cursor alone. The ring must end exactly at the saved prefix.
+    const size_t bytes = span.hi == pos && span.lo < pos
+        ? size_t(pos - span.lo) * 2 * c_.layers * c_.n_kv * c_.head_dim * sizeof(uint16_t) : 0;
+    std::string fatal;
+    snapshots_.save(owner, span, bytes, [&](uint8_t* p) {
+        return snapshot_io(b, span, p, bytes, true, fatal);
+    });
+    snapshot_log("save", start);
+    if (fatal.empty()) return true;
+    err = std::move(fatal);
+    return false;
+}
+
+bool Dflash2Drafter::load_snapshot(int b, int64_t pos, const DraftSnapshots::Ticket& owner, std::string& err) {
+    forget_before(b, pos);
+    if (!snapshots_.enabled() || !has_rings(b)) return true;
+    const auto start = DraftSnapshots::Clock::now();
+    DraftSpan span;
+    {
+        // Pin the entry against eviction throughout H2D without blocking draft readers.
+        std::lock_guard<std::mutex> cache(snapshot_mu_);
+        std::string fatal;
+        snapshots_.restore(owner, pos, span, [&](uint8_t* data, size_t bytes, DraftSpan range) {
+            return snapshot_io(b, range, data, bytes, false, fatal);
+        });
+        snapshot_log("restore", start);
+        if (!fatal.empty()) { err = std::move(fatal); return false; }
+    }
+    if (span.lo < pos) {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        committed_[size_t(b)] = span;
+        from_[size_t(b)] = span.lo;
+    }
+    return true;
+}
+
+void Dflash2Drafter::mount_snapshot(int b, int64_t pos) {
+    if (!snapshots_.enabled()) return;
+    std::lock_guard<std::mutex> guard(from_mu_);
+    if (b < 0 || size_t(b) >= committed_.size()) return;
+    auto& span = committed_[size_t(b)];
+    span.mount(pos);
+    from_[size_t(b)] = span.lo;
+}
+
+void Dflash2Drafter::snapshot_keep(int b, int64_t pos, int n) {
+    if (!snapshots_.enabled()) return;
+    std::lock_guard<std::mutex> guard(from_mu_);
+    if (b >= 0 && size_t(b) < committed_.size()) committed_[size_t(b)].append(pos, n, c_.window);
+}
+
+
 void Dflash2Drafter::forget_before(int sess, int64_t pos) {
     std::lock_guard<std::mutex> guard(from_mu_);
-    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
+    if (sess >= 0 && (size_t) sess < from_.size()) {
+        const auto floor = std::max<int64_t>(pos, 0);
+        from_[size_t(sess)] = floor;
+        if (snapshots_.enabled()) committed_[size_t(sess)] = {floor, floor};
+    }
 }
 
 void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
@@ -234,7 +341,9 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         return false;
     }
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
-    { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
+    { std::lock_guard<std::mutex> guard(from_mu_);
+      from_[(size_t) sess] = std::min(from_[(size_t) sess], pos);
+      if (lane == 1 && snapshots_.enabled()) committed_[size_t(sess)].append(pos, n, c_.window); }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
@@ -310,7 +419,10 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     {
         std::lock_guard<std::mutex> guard(from_mu_);
         for (int i = 0; i < count; ++i)
-            if (n[i] > 0) from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
+            if (n[i] > 0) {
+                from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
+                if (snapshots_.enabled()) committed_[size_t(sess[i])].append(pos[i], n[i], c_.window);
+            }
     }
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
@@ -586,8 +698,8 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     const int B = blk_, D1 = B - 1, RB = B * count;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
-    int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
-    if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
+    int32_t* ht = h_meta_ + (size_t) (4 * B + 1) * out0;
+    if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) (4 * RB + count) * sizeof(int32_t), cudaMemcpyHostToDevice, s), err)) return false;
     native_embed()->gather_dev(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
@@ -640,6 +752,8 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             { std::lock_guard<std::mutex> guard(from_mu_);
               g.min_pos = use_pos_dev ? 0 : std::min(from_[(size_t) sess[i]], pos[i]); }
             g.pos_dev = use_pos_dev ? pos3 + (size_t) (i * B) * 3 : nullptr;
+            // Each graph replay uploads count floors immediately after pos3.
+            g.floor_offset = use_pos_dev ? 3 * (RB - i * B) + i : 0;
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
                                       c_.head_dim, false, cap_);
@@ -709,16 +823,13 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
         return false;
     }
     // the blocks' tokens (the anchor, then the mask token) and positions, one upload
-    int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
+    int32_t* ht = h_meta_ + (size_t) (4 * B + 1) * out0;
     int32_t* hp = ht + RB;
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
         if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
-        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
-        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
         { std::lock_guard<std::mutex> guard(from_mu_);
-          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
+          ht[4 * RB + i] = (int32_t) std::min(from_[(size_t) sess[i]], pos[i]); }
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;

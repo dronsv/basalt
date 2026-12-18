@@ -24,6 +24,7 @@
 // values, so the same picks).  One ring set per session (a batch slot
 // or the main sequence).  Every call runs on the stream it is given.
 #pragma once
+#include "basalt/models/qwen4exp/decode/dflash2_snapshots.hpp"
 
 #include "basalt/kernels/q8_mma.hpp"
 
@@ -99,8 +100,12 @@ public:
     /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
     /// draft_batch refuse a session without one.
     bool rings_for(int sess, std::string& err);
-    /// A slot copy leaves its drafter's rings behind. Start attention at the copied position; 0 clears the floor.
+    /// Slot copies and KV restores omit draft rings. Start at the restored position. Zero clears the floor.
     void forget_before(int sess, int64_t pos);
+    bool save_snapshot(int b, int64_t pos, DraftSnapshots::Ticket& owner, std::string& err);
+    bool load_snapshot(int b, int64_t pos, const DraftSnapshots::Ticket& owner, std::string& err);
+    void mount_snapshot(int b, int64_t pos);
+    void snapshot_keep(int b, int64_t pos, int n);
     /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
     void skip_prompt_gap(int sess, int64_t tail);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
@@ -266,6 +271,11 @@ private:
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
+    std::mutex snapshot_mu_;   // serializes cache operations, never nested with from_mu_
+    DraftSnapshots snapshots_;
+    std::vector<DraftSpan> committed_;
+    bool snapshot_io(int b, DraftSpan span, uint8_t* host, size_t bytes, bool saving, std::string& err);
+    void snapshot_log(const char* op, DraftSnapshots::Clock::time_point start);
     std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
                                         ///< windows) and the prompt-read thread both RMW it for the same session, and a
                                         ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was

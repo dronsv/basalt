@@ -316,6 +316,8 @@ struct ConversationKv {
     /// A draft layer whose pages may hold another sequence's cells below some cell: the first cell they hold as
     /// written (-1: not known; such an image proves no draft window)
     int64_t held_from = -1;
+    // Process-local identity on the first KV layer only. Never serialized.
+    std::shared_ptr<const void> draft_ticket = {};
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
@@ -580,6 +582,10 @@ public:
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr) {
         drop_reuse();
         reuse_owner_ = owner;
+        // A retained allocation no longer owns the parked image.
+        if (!kv.empty()) kv.front().draft_ticket.reset();
+        for (auto& stage : stage_kv)
+            if (!stage.empty()) stage.front().draft_ticket.reset();
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
         // Retained buffers are admitted into what remains after every park, including idle slots.

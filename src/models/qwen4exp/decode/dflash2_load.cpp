@@ -365,6 +365,12 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
+    const auto mib = int64_t(std::clamp(basalt::core::exp_flag("df_snapshot_mib", 0), 0.0, 65536.0));
+    const auto ttl_s = int64_t(std::clamp(basalt::core::exp_flag("df_snapshot_ttl_s", 1800), 0.0, 604800.0));
+    snapshots_.configure(size_t(mib) << 20, ttl_s);
+    committed_.assign(rings_.size(), DraftSpan{});
+    if (snapshots_.enabled())
+        basalt::log::info("basalt dflash2", "snapshot cache %lld MiB TTL %lld s", (long long) mib, (long long) ttl_s);
     if (!rings_for(0, err)) return false;
     const int B = c_.block;
     // the draft scratch: a block per batch slot (draft takes the first block's rows)
@@ -411,7 +417,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     pairs_ = (float*) dev(kernels::candidate_path_pair_floats(B - 1, c_.top_k) * 4, ok);
     hq_ = dev((size_t) RB * N * 2 + 4096, ok);
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
-    tok_ = (int32_t*) dev((size_t) (4 * RB + 64) * 4, ok);   // draft_batch: the tokens, then 3 positions a row
+    tok_ = (int32_t*) dev((size_t) (4 * RB + kBatchSlots + 64) * 4, ok);   // draft_batch: tokens, 3 positions per row, then a floor per slot
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
     const size_t q_cells = bank_offset(kBatchSlots + 1, B - 1, c_.top_k);
@@ -449,7 +455,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         q_p_ = q_p_bank_[0];
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
-    if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
+    if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + kBatchSlots + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_draws_, (size_t) kBatchSlots * sizeof(kernels::CandidateDraw), cudaHostAllocDefault) !=

@@ -391,7 +391,9 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
             }
         }
     }
-    return cards_idle("running state", e);
+    if (!cards_idle("running state", e)) return false;
+    if (df_on) dflash2.mount_snapshot(b, pos);
+    return true;
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
@@ -432,6 +434,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
     kv.clear();
     if (keep) kv = std::move(reuse->kv);
     kv.resize(layers);
+    if (!kv.empty()) kv.front().draft_ticket.reset();   // the allocator can recycle a former image
     i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -447,6 +450,7 @@ bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& k
                        : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), g, positions, false, e))
             return false;
     }
+    if (df_on && !kv.empty() && !dflash2.save_snapshot(b, positions, kv.front().draft_ticket, e)) return false;
     return true;
 }
 
@@ -476,7 +480,9 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
-    if (df_on) dflash2.forget_before(b, 0);
+    // Restoring target KV leaves the DFlash-2 ring untouched. Ignore stale rows.
+    if (df_on && !kv.empty()) return dflash2.load_snapshot(b, positions, kv.front().draft_ticket, e);
+    if (df_on) dflash2.forget_before(b, positions);
     return true;
 }
 
@@ -574,7 +580,8 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (df_on) dflash2.forget_before(b, 0);
+    // Restoring target KV leaves the DFlash-2 ring untouched. Ignore stale rows.
+    if (df_on) dflash2.forget_before(b, positions);
     return true;
 }
 
