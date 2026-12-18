@@ -619,7 +619,8 @@ int main(int argc, char** argv) {
                 const int64_t p0 = positions[pi];
                 ++pd_tot;
                 const int32_t p32 = (int32_t) p0;
-                const int32_t floor = !dynamic || pi % 3 == 0 ? 0 : (pi % 3 == 1 ? p32 : p32 / 2);
+                const int32_t floor = !dynamic || pi % 4 == 0 ? 0 :
+                                      pi % 4 == 1 ? p32 : pi % 4 == 2 ? p32 / 2 : p32 - 37;
                 const int32_t meta[2] = {p32, floor};
                 ck(cudaMemcpy(dpos_df, meta, sizeof(meta), cudaMemcpyHostToDevice), "df cp pos");
                 basalt::kernels::GqaWindowSeg ref_seg = cap_seg;

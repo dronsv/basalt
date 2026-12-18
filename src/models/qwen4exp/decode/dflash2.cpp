@@ -189,19 +189,31 @@ uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
 // contiguous in rings_for(). Two rectangles suffice even across ring wrap.
 bool Dflash2Drafter::snapshot_io(int b, DraftSpan span, uint8_t* host, size_t bytes, bool saving, std::string& err) {
     const size_t row = size_t(c_.n_kv) * c_.head_dim * sizeof(uint16_t);
-    const size_t pitch = size_t(cap_) * row, packed = size_t(span.hi - span.lo) * row;
-    if (span.hi - span.lo > c_.window || bytes != packed * 2 * c_.layers) {
-        err = "dflash2: incompatible snapshot geometry";
+    if (span.lo < 0 || span.hi <= span.lo || span.hi - span.lo > c_.window ||
+        bytes != size_t(span.hi - span.lo) * row * 2 * c_.layers) {
+        basalt::log::warn("basalt dflash2", "skipping incompatible snapshot");
         return false;
     }
+    const OnDevice on_df(0);
+    const size_t pitch = size_t(cap_) * row, packed = size_t(span.hi - span.lo) * row;
     auto* dev = reinterpret_cast<uint8_t*>(rings_[size_t(b)][0].k);
+    cudaError_t rc = cudaSuccess;
     const bool ok = draft_stripes(span, cap_, row, [&](size_t d, size_t h, size_t width) {
-        const auto rc = saving
+        rc = saving
             ? cudaMemcpy2D(host + h, packed, dev + d, pitch, width, 2 * c_.layers, cudaMemcpyDeviceToHost)
             : cudaMemcpy2D(dev + d, pitch, host + h, packed, width, 2 * c_.layers, cudaMemcpyHostToDevice);
-        return draft_ok(rc, err);
+        return rc == cudaSuccess;
     });
-    return ok && (saving || draft_ok(cudaStreamSynchronize(nullptr), err));
+    // Drain even a partial upload before the slot can be reused. A sync failure
+    // or an unexpected CUDA error may concern the target as well.
+    if (!saving && !draft_ok(cudaStreamSynchronize(nullptr), err)) return false;
+    if (ok) return true;
+    if (rc != cudaErrorInvalidValue && rc != cudaErrorInvalidPitchValue && rc != cudaErrorMemoryAllocation)
+        return draft_ok(rc, err);
+    const auto pending = cudaGetLastError();
+    if (pending != cudaSuccess && pending != rc) return draft_ok(pending, err);
+    basalt::log::warn("basalt dflash2", "skipping snapshot copy (%s)", cudaGetErrorString(rc));
+    return false;
 }
 
 void Dflash2Drafter::snapshot_log(const char* op, DraftSnapshots::Clock::time_point start) {
@@ -217,31 +229,46 @@ bool Dflash2Drafter::save_snapshot(int b, int64_t pos, DraftSnapshots::Ticket& o
     owner.reset();
     if (!snapshots_.enabled() || !has_rings(b)) return true;
     const auto start = DraftSnapshots::Clock::now();
-    std::lock_guard<std::mutex> guard(from_mu_);
-    DraftSpan span = committed_[size_t(b)];
-    span.lo = std::max(span.lo, from_[size_t(b)]);
+    DraftSpan span;
+    {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        span = committed_[size_t(b)];
+        span.lo = std::max(span.lo, from_[size_t(b)]);
+    }
+    std::lock_guard<std::mutex> cache(snapshot_mu_);
     // No inference from a cursor alone. The ring must end exactly at the saved prefix.
     const size_t bytes = span.hi == pos && span.lo < pos
         ? size_t(pos - span.lo) * 2 * c_.layers * c_.n_kv * c_.head_dim * sizeof(uint16_t) : 0;
-    const bool ok = snapshots_.save(owner, span, bytes, [&](uint8_t* p) {
-        return snapshot_io(b, span, p, bytes, true, err);
+    std::string fatal;
+    snapshots_.save(owner, span, bytes, [&](uint8_t* p) {
+        return snapshot_io(b, span, p, bytes, true, fatal);
     });
     snapshot_log("save", start);
-    return ok;
+    if (fatal.empty()) return true;
+    err = std::move(fatal);
+    return false;
 }
 
 bool Dflash2Drafter::load_snapshot(int b, int64_t pos, const DraftSnapshots::Ticket& owner, std::string& err) {
     forget_before(b, pos);
     if (!snapshots_.enabled() || !has_rings(b)) return true;
     const auto start = DraftSnapshots::Clock::now();
-    std::lock_guard<std::mutex> guard(from_mu_);
     DraftSpan span;
-    if (!snapshots_.restore(owner, pos, span, [&](uint8_t* data, size_t bytes, DraftSpan range) {
-        return snapshot_io(b, range, data, bytes, false, err);
-    })) return false;
-    committed_[size_t(b)] = span;
-    from_[size_t(b)] = span.lo;
-    snapshot_log("restore", start);
+    {
+        // Pin the entry against eviction throughout H2D without blocking draft readers.
+        std::lock_guard<std::mutex> cache(snapshot_mu_);
+        std::string fatal;
+        snapshots_.restore(owner, pos, span, [&](uint8_t* data, size_t bytes, DraftSpan range) {
+            return snapshot_io(b, range, data, bytes, false, fatal);
+        });
+        snapshot_log("restore", start);
+        if (!fatal.empty()) { err = std::move(fatal); return false; }
+    }
+    if (span.lo < pos) {
+        std::lock_guard<std::mutex> guard(from_mu_);
+        committed_[size_t(b)] = span;
+        from_[size_t(b)] = span.lo;
+    }
     return true;
 }
 

@@ -34,7 +34,7 @@ bool draft_stripes(DraftSpan span, int64_t cap, size_t row, Copy copy) {
            (n == first || copy(0, size_t(first) * row, size_t(n - first) * row));
 }
 
-// Serialised by the drafter's from_mu_. One instance per model load.
+// Serialised by the drafter's snapshot_mu_. One instance per model load.
 // A RAM image owns its opaque identity. Copies of the identity never own payload bytes.
 class DraftSnapshots {
 public:
@@ -62,14 +62,14 @@ public:
             return true;
         }
         while (used_ > budget_ - size) {
-            used_ -= entries_.back().data.size();
+            used_ -= entries_.back().size;
             entries_.pop_back();
             ++stats.evicted;
         }
         try {
             auto id = std::make_shared<unsigned char>(0);
-            Entry item{id, span, now, std::vector<uint8_t>(size)};
-            if (!read(item.data.data())) return false;
+            Entry item{id, span, now, size, std::make_unique_for_overwrite<uint8_t[]>(size)};
+            if (!read(item.data.get())) { ++stats.skipped; return false; }
             entries_.push_front(std::move(item));
             owner = std::move(id);
             used_ += size;
@@ -87,7 +87,7 @@ public:
         prune(now);
         if (owner) for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->span.hi != pos || it->owner.lock() != owner) continue;
-            if (!write(it->data.data(), it->data.size(), it->span)) return false;
+            if (!write(it->data.get(), it->size, it->span)) { ++stats.misses; return false; }
             span = it->span;
             it->used = now;
             entries_.splice(entries_.begin(), entries_, it);
@@ -102,14 +102,15 @@ private:
         std::weak_ptr<const void> owner;
         DraftSpan span;
         Clock::time_point used;
-        std::vector<uint8_t> data;
+        size_t size;
+        std::unique_ptr<uint8_t[]> data;
     };
     void prune(Clock::time_point now) {
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->owner.expired()) ++stats.retired;
             else if (now - it->used >= ttl_) ++stats.expired;
             else { ++it; continue; }
-            used_ -= it->data.size();
+            used_ -= it->size;
             it = entries_.erase(it);
         }
     }

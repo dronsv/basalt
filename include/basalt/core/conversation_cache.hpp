@@ -582,6 +582,10 @@ public:
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, const void* owner = nullptr) {
         drop_reuse();
         reuse_owner_ = owner;
+        // A retained allocation no longer owns the parked image.
+        if (!kv.empty()) kv.front().draft_ticket.reset();
+        for (auto& stage : stage_kv)
+            if (!stage.empty()) stage.front().draft_ticket.reset();
         ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}};
         for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}});
         // Retained buffers are admitted into what remains after every park, including idle slots.

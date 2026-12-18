@@ -271,6 +271,7 @@ private:
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
+    std::mutex snapshot_mu_;   // serializes cache operations, never nested with from_mu_
     DraftSnapshots snapshots_;
     std::vector<DraftSpan> committed_;
     bool snapshot_io(int b, DraftSpan span, uint8_t* host, size_t bytes, bool saving, std::string& err);
